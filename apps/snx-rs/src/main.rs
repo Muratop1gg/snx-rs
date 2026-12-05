@@ -99,7 +99,7 @@ fn main() -> anyhow::Result<()> {
         .block_on(async_main(mode, json, params));
 
     if json && let Err(ref e) = result {
-        json::emit(json!({ "event": "error", "message": e.to_string() }));
+        json::emit(json!({ "event": "error", "message": format!("{e:#}") }));
     }
 
     result
