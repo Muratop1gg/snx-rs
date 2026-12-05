@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `socks-proxy` option (`--socks-proxy` on the command line): the tunnel is exposed as a local SOCKS5 proxy instead of a tun device. The IP stack runs in user space, no routes or DNS settings are changed and no root is needed. Destinations in the acquired routes go through the tunnel, the rest is dialed directly; names are resolved by the tunnel's DNS servers first.
+- `--json` flag for the standalone and info modes: events and prompts are printed as JSON lines and answers are read from stdin, for use by other programs.
+
 ## [6.7.1] - 2026-12-04
 
 ### Added

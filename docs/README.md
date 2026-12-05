@@ -12,6 +12,7 @@
 * [Mobile Access Authentication](mobile-access.md)
 * [Certificate Authentication and Trust](certificates.md)
 * [Persistent IPsec Session](persistent-ipsec-session.md)
+* [SOCKS5 Proxy Mode](socks-proxy.md)
 * [Additional Usage Notes](additional-notes.md)
 * [Troubleshooting](troubleshooting.md)
 * [Contributing](contributing.md)

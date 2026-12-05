@@ -4,6 +4,7 @@ use clap::{CommandFactory, Parser};
 use futures::pin_mut;
 use i18n::tr;
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::json;
 use snxcore::{
     model::{
         MfaType, PromptInfo, SessionState,
@@ -22,6 +23,7 @@ use tracing::{debug, metadata::LevelFilter, warn};
 use crate::cmdline::CmdlineParams;
 
 mod cmdline;
+mod json;
 #[cfg(target_os = "windows")]
 mod service;
 
@@ -67,28 +69,8 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if cmdline_params.mode.requires_root() {
-        Platform::get().check_privileges()?;
-    }
-
-    #[cfg(target_os = "windows")]
-    match cmdline_params.mode {
-        OperationMode::Service => return service::run(),
-        OperationMode::Install => return service::install(),
-        OperationMode::Uninstall => return service::uninstall(),
-        _ => {}
-    }
-
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async_main(cmdline_params))
-}
-
-async fn async_main(cmdline_params: CmdlineParams) -> anyhow::Result<()> {
-    Platform::get().init();
-
     let mode = cmdline_params.mode;
+    let json = cmdline_params.json;
 
     let mut params = if let Some(ref config_file) = cmdline_params.config_file {
         TunnelParams::load(config_file)?
@@ -97,10 +79,46 @@ async fn async_main(cmdline_params: CmdlineParams) -> anyhow::Result<()> {
     };
     cmdline_params.merge_into_tunnel_params(&mut params);
 
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(params.log_level.parse::<LevelFilter>().unwrap_or(LevelFilter::OFF))
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)?;
+    let userspace = matches!(mode, OperationMode::Standalone) && params.socks_proxy.is_some();
+
+    if mode.requires_root() && !userspace {
+        Platform::get().check_privileges()?;
+    }
+
+    #[cfg(target_os = "windows")]
+    match mode {
+        OperationMode::Service => return service::run(),
+        OperationMode::Install => return service::install(),
+        OperationMode::Uninstall => return service::uninstall(),
+        _ => {}
+    }
+
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(mode, json, params));
+
+    if json && let Err(ref e) = result {
+        json::emit(json!({ "event": "error", "message": e.to_string() }));
+    }
+
+    result
+}
+
+async fn async_main(mode: OperationMode, json: bool, params: TunnelParams) -> anyhow::Result<()> {
+    Platform::get().init();
+
+    let level = params.log_level.parse::<LevelFilter>().unwrap_or(LevelFilter::OFF);
+    if json {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_writer(std::io::stderr)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)?;
+    } else {
+        let subscriber = tracing_subscriber::fmt().with_max_level(level).finish();
+        tracing::subscriber::set_global_default(subscriber)?;
+    }
 
     debug!(">>> Starting snx-rs client version {}", env!("CARGO_PKG_VERSION"));
 
@@ -109,13 +127,17 @@ async fn async_main(cmdline_params: CmdlineParams) -> anyhow::Result<()> {
     match mode {
         OperationMode::Standalone => {
             debug!("Running in standalone mode");
-            main_standalone(factory, params).await
+            if json {
+                main_standalone(factory, params, json::JsonPrompt, true).await
+            } else {
+                main_standalone(factory, params, TtyPrompt, false).await
+            }
         }
         OperationMode::Command => {
             debug!("Running in command mode");
             main_command(factory).await
         }
-        OperationMode::Info => main_info(factory, params).await,
+        OperationMode::Info => main_info(factory, params, json).await,
         OperationMode::Enroll => main_enroll(factory, params).await,
         OperationMode::Renew => main_renew(factory, params).await,
         #[cfg(target_os = "windows")]
@@ -123,7 +145,7 @@ async fn async_main(cmdline_params: CmdlineParams) -> anyhow::Result<()> {
     }
 }
 
-async fn main_info<F>(factory: F, params: TunnelParams) -> anyhow::Result<()>
+async fn main_info<F>(factory: F, params: TunnelParams, json: bool) -> anyhow::Result<()>
 where
     F: TunnelConnectorFactory,
 {
@@ -133,7 +155,11 @@ where
     let params = Arc::new(params);
     let connector = factory.new_gateway_connector(params.clone());
     let info = connector.get_gateway_information().await?;
-    info.print_login_options(&params.server_name);
+    if json {
+        json::emit_login_options(&info);
+    } else {
+        info.print_login_options(&params.server_name);
+    }
 
     Ok(())
 }
@@ -234,13 +260,12 @@ where
     await_termination(server.run()).await
 }
 
-async fn main_standalone<F>(factory: F, mut params: TunnelParams) -> anyhow::Result<()>
+async fn main_standalone<F, P>(factory: F, mut params: TunnelParams, tty_prompt: P, json: bool) -> anyhow::Result<()>
 where
     F: TunnelConnectorFactory,
+    P: SecurePrompt,
 {
     let (command_sender, command_receiver) = mpsc::channel(16);
-
-    let tty_prompt = TtyPrompt;
 
     if params.server_name.is_empty() || params.login_type.is_empty() {
         anyhow::bail!(tr!("error-missing-required-parameters"));
@@ -308,8 +333,12 @@ where
                     .await?;
             }
             MfaType::IdentityProvider => {
-                println!("{}", tr!("cli-identity-provider-auth"));
-                println!("{}", challenge.prompt);
+                if json {
+                    json::emit(json!({ "event": "open_url", "url": challenge.prompt }));
+                } else {
+                    println!("{}", tr!("cli-identity-provider-auth"));
+                    println!("{}", challenge.prompt);
+                }
                 let otp = OtpListener::new().await?.acquire_otp().await?;
                 session = tunnel_connector
                     .challenge_code(session, &params.user_name, &otp)
@@ -347,6 +376,8 @@ where
         let _ = command_sender.send(TunnelCommand::Terminate(true)).await;
     });
 
+    let event_params = params.clone();
+
     tokio::spawn(async move {
         while let Some(event) = event_receiver.recv().await {
             let _ = tunnel_connector
@@ -355,6 +386,9 @@ where
                 .inspect_err(|e| warn!("{e}"));
 
             match event {
+                TunnelEvent::Connected(info) if json => {
+                    json::emit(json::connected_event(&event_params, &info));
+                }
                 TunnelEvent::Connected(info) => {
                     println!("{}", info.print(false));
                     println!("{}", tr!("cli-tunnel-connected"));
@@ -369,7 +403,11 @@ where
 
     tunnel.run(command_receiver, event_sender).await?;
 
-    println!("\n{}", tr!("cli-tunnel-disconnected"));
+    if json {
+        json::emit(json!({ "event": "disconnected" }));
+    } else {
+        println!("\n{}", tr!("cli-tunnel-disconnected"));
+    }
 
     Ok(())
 }

@@ -15,7 +15,9 @@ pub mod connector;
 pub mod device;
 pub mod gateway;
 pub mod ipsec;
+pub mod socks;
 pub mod ssl;
+pub mod userspace;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TunnelCommand {

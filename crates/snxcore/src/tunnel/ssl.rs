@@ -35,7 +35,11 @@ use crate::{
     },
     sexpr::SExpression,
     tunnel::{
-        GatewayConnector, TunnelCommand, TunnelEvent, VpnTunnel, device::TunDevice, ssl::keepalive::KeepaliveRunner,
+        GatewayConnector, TunnelCommand, TunnelEvent, VpnTunnel,
+        device::{TunDevice, TunnelDevice},
+        socks::SocksServer,
+        ssl::keepalive::KeepaliveRunner,
+        userspace::{TunnelRoutes, UserspaceStack},
     },
     util,
 };
@@ -251,6 +255,41 @@ impl SslTunnel {
             .await;
     }
 
+    async fn split_routes(&self, address: Ipv4Net) -> anyhow::Result<Vec<Ipv4Net>> {
+        let ranges = if let Some(ref range) = self.hello_reply.range {
+            range.clone()
+        } else {
+            let client_settings = self
+                .gateway_connector
+                .get_client_settings(&self.session.session_id)
+                .await?;
+            client_settings.updated_policies.range.settings
+        };
+        let subnets = util::ranges_to_subnets(&ranges).collect::<Vec<_>>();
+
+        let mut routes = Vec::with_capacity(subnets.len() + self.params.add_routes.len());
+        routes.extend(&self.params.add_routes);
+        routes.extend(subnets);
+        routes.retain(|r| !self.params.ignore_routes.contains(r));
+
+        if address.prefix_len() < 32 {
+            routes.push(address.trunc());
+        }
+
+        Ok(routes)
+    }
+
+    async fn tunnel_routes(&self, address: Ipv4Net) -> anyhow::Result<TunnelRoutes> {
+        Ok(TunnelRoutes {
+            full: self.params.default_route,
+            subnets: if self.params.no_routing {
+                self.params.add_routes.clone()
+            } else {
+                self.split_routes(address).await?
+            },
+        })
+    }
+
     pub async fn setup_routing(&mut self, device_config: &DeviceConfig) -> anyhow::Result<()> {
         let configurator = Platform::get()
             .new_routing_configurator(&device_config.name, TunnelType::SSL)
@@ -267,29 +306,9 @@ impl SslTunnel {
                 disable_ipv6: self.params.disable_ipv6,
             }
         } else {
-            let ranges = if let Some(ref range) = self.hello_reply.range {
-                range.clone()
-            } else {
-                let client_settings = self
-                    .gateway_connector
-                    .get_client_settings(&self.session.session_id)
-                    .await?;
-                client_settings.updated_policies.range.settings
-            };
-            let subnets = util::ranges_to_subnets(&ranges).collect::<Vec<_>>();
-
-            let mut routes = Vec::with_capacity(subnets.len() + self.params.add_routes.len());
-            routes.extend(&self.params.add_routes);
-            routes.extend(subnets);
-            routes.retain(|r| !self.params.ignore_routes.contains(r));
-
-            if device_config.address.prefix_len() < 32 {
-                routes.push(device_config.address.trunc());
-            }
-
             RoutingConfig::Split {
                 destination: self.gateway_address,
-                routes,
+                routes: self.split_routes(device_config.address).await?,
             }
         };
 
@@ -360,35 +379,53 @@ impl VpnTunnel for SslTunnel {
             .as_deref()
             .unwrap_or(TunnelParams::DEFAULT_SSL_IF_NAME);
 
-        let tun = TunDevice::new(name_hint)?;
-        let tun_name = tun.name().to_owned();
-
-        let device_config = DeviceConfig {
-            name: tun_name.clone(),
-            mtu: self.params.mtu,
-            address: netmask
-                .and_then(|netmask| Ipv4Net::with_netmask(ip_address, netmask).ok())
-                .unwrap_or_else(|| Ipv4Net::from(ip_address)),
-            allow_forwarding: self.params.allow_forwarding,
-        };
-
-        Platform::get()
-            .new_network_interface()
-            .configure_device(&device_config)
-            .await?;
-
-        let dev = tun.inner();
-        let tun_sender = dev.clone();
-        let tun_receiver = dev.clone();
-
-        self.tun_device = Some(tun);
+        let address = netmask
+            .and_then(|netmask| Ipv4Net::with_netmask(ip_address, netmask).ok())
+            .unwrap_or_else(|| Ipv4Net::from(ip_address));
 
         let resolver_config = self.make_resolver_config().await;
 
-        self.setup_routing(&device_config).await?;
-        if !self.params.no_dns {
-            self.setup_dns(&resolver_config, &tun_name, false).await?;
-        }
+        let mut socks_server = None;
+
+        let (dev, tun_name) = if let Some(socks_proxy) = self.params.socks_proxy {
+            let stack = UserspaceStack::new(ip_address, self.params.mtu);
+            let listener = SocksServer::bind(socks_proxy).await?;
+            let server = SocksServer::new(
+                stack.clone(),
+                self.tunnel_routes(address).await?,
+                resolver_config.dns_servers.clone(),
+            );
+            socks_server = Some(tokio::spawn(server.run(listener)));
+            (TunnelDevice::Userspace(stack), format!("socks5://{socks_proxy}"))
+        } else {
+            let tun = TunDevice::new(name_hint)?;
+            let tun_name = tun.name().to_owned();
+
+            let device_config = DeviceConfig {
+                name: tun_name.clone(),
+                mtu: self.params.mtu,
+                address,
+                allow_forwarding: self.params.allow_forwarding,
+            };
+
+            Platform::get()
+                .new_network_interface()
+                .configure_device(&device_config)
+                .await?;
+
+            let dev = TunnelDevice::Tun(tun.inner());
+
+            self.tun_device = Some(tun);
+
+            self.setup_routing(&device_config).await?;
+            if !self.params.no_dns {
+                self.setup_dns(&resolver_config, &tun_name, false).await?;
+            }
+            (dev, tun_name)
+        };
+
+        let tun_sender = dev.clone();
+        let tun_receiver = dev;
 
         let mut snx_receiver = self.receiver.take().unwrap();
 
@@ -433,8 +470,8 @@ impl VpnTunnel for SslTunnel {
             dns_servers: resolver_config.dns_servers,
             search_domains: resolver_config.search_domains,
             interface_name: tun_name,
-            dns_configured: !self.params.no_dns,
-            routing_configured: !self.params.no_routing,
+            dns_configured: !self.params.no_dns && socks_server.is_none(),
+            routing_configured: !self.params.no_routing && socks_server.is_none(),
             default_route: self.params.default_route,
             profile_id: self.params.profile_id,
             profile_name: self.params.profile_name.clone(),
@@ -476,6 +513,10 @@ impl VpnTunnel for SslTunnel {
                 }
             }
         };
+
+        if let Some(server) = socks_server {
+            server.abort();
+        }
 
         let _ = event_sender.send(TunnelEvent::Disconnected).await;
 

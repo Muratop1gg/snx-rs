@@ -1,4 +1,8 @@
-use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 use clap::Parser;
 use ipnet::Ipv4Net;
@@ -278,6 +282,18 @@ pub struct CmdlineParams {
         help = "Authentication factor to use when the server advertises a user_defined factor, e.g. certificate"
     )]
     pub user_defined_factor: Option<String>,
+
+    #[clap(
+        long = "socks-proxy",
+        help = "Expose the tunnel as a SOCKS5 proxy on this address instead of a tun device, e.g. 127.0.0.1:1080. Needs no root"
+    )]
+    pub socks_proxy: Option<SocketAddr>,
+
+    #[clap(
+        long = "json",
+        help = "Standalone and info modes: print JSON events to stdout and read prompt answers from stdin, one per line"
+    )]
+    pub json: bool,
 }
 
 impl CmdlineParams {
@@ -457,6 +473,10 @@ impl CmdlineParams {
 
         if let Some(user_defined_factor) = self.user_defined_factor {
             other.user_defined_factor = Some(user_defined_factor).filter(|v| !v.is_empty());
+        }
+
+        if let Some(socks_proxy) = self.socks_proxy {
+            other.socks_proxy = Some(socks_proxy);
         }
     }
 }

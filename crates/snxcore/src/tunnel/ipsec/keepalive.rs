@@ -14,7 +14,10 @@ use tracing::{debug, trace, warn};
 use crate::{
     model::params::TunnelParams,
     platform::{NetworkInterface, Platform, PlatformAccess, UdpSocketExt},
-    tunnel::TunnelEvent,
+    tunnel::{
+        TunnelEvent,
+        userspace::{TunnelUdpSocket, UserspaceStack},
+    },
 };
 
 const KEEPALIVE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,6 +46,7 @@ pub struct KeepaliveRunner {
     ready: Arc<AtomicBool>,
     initial_delay: Option<Duration>,
     event_sender: Option<mpsc::Sender<TunnelEvent>>,
+    stack: Option<Arc<UserspaceStack>>,
 }
 
 impl KeepaliveRunner {
@@ -55,17 +59,20 @@ impl KeepaliveRunner {
             ready,
             initial_delay,
             event_sender: None,
+            stack: None,
         }
     }
 
-    pub fn set_event_sender(&mut self, event_sender: mpsc::Sender<TunnelEvent>) {
-        self.event_sender = Some(event_sender);
+    pub fn set_userspace_stack(&mut self, stack: Arc<UserspaceStack>) {
+        self.stack = Some(stack);
     }
 
-    pub async fn run(&self) -> anyhow::Result<()> {
-        let udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    async fn bind(&self) -> anyhow::Result<TunnelUdpSocket> {
+        if let Some(stack) = &self.stack {
+            return Ok(TunnelUdpSocket::Userspace(stack.udp_bind().await?));
+        }
 
-        let target = SocketAddr::V4(SocketAddrV4::new(self.dst, TunnelParams::IPSEC_KEEPALIVE_PORT));
+        let udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Disable UDP checksum validation for incoming packets.
         // Checkpoint gateway doesn't set it correctly.
@@ -77,6 +84,18 @@ impl KeepaliveRunner {
             // packets out of the physical adapter in plaintext.
             udp.bind_to_tunnel(&self.tunnel_device)?;
         }
+
+        Ok(TunnelUdpSocket::Os(udp))
+    }
+
+    pub fn set_event_sender(&mut self, event_sender: mpsc::Sender<TunnelEvent>) {
+        self.event_sender = Some(event_sender);
+    }
+
+    pub async fn run(&self) -> anyhow::Result<()> {
+        let udp = self.bind().await?;
+
+        let target = SocketAddr::V4(SocketAddrV4::new(self.dst, TunnelParams::IPSEC_KEEPALIVE_PORT));
 
         let mut num_failures = 0;
 

@@ -33,8 +33,10 @@ use crate::{
     },
     tunnel::{
         GatewayConnector, TunnelCommand, TunnelEvent,
-        device::TunDevice,
+        device::{TunDevice, TunnelDevice},
         ipsec::{keepalive::KeepaliveRunner, scv::ScvRunner},
+        socks::SocksServer,
+        userspace::{TunnelRoutes, UserspaceStack},
     },
     util,
 };
@@ -154,6 +156,29 @@ impl TunIPsecTunnel {
             .await;
     }
 
+    fn split_routes(&self, session: &IPsecSession) -> anyhow::Result<Vec<Ipv4Net>> {
+        let mut routes = Vec::with_capacity(self.subnets.len() + self.params.add_routes.len());
+        routes.extend(&self.params.add_routes);
+        routes.extend(&self.subnets);
+        routes.retain(|r| !self.params.ignore_routes.contains(r));
+        let network = Ipv4Net::with_netmask(session.address, session.netmask)?;
+        if network.prefix_len() < 32 {
+            routes.push(network.trunc());
+        }
+        Ok(routes)
+    }
+
+    fn tunnel_routes(&self, session: &IPsecSession) -> anyhow::Result<TunnelRoutes> {
+        Ok(TunnelRoutes {
+            full: self.params.default_route,
+            subnets: if self.params.no_routing {
+                self.params.add_routes.clone()
+            } else {
+                self.split_routes(session)?
+            },
+        })
+    }
+
     pub async fn setup_routing(&mut self, dev_name: &str, session: &IPsecSession) -> anyhow::Result<()> {
         let configurator = Platform::get()
             .new_routing_configurator(dev_name, TunnelType::IPsec)
@@ -170,17 +195,9 @@ impl TunIPsecTunnel {
                 disable_ipv6: self.params.disable_ipv6,
             }
         } else {
-            let mut routes = Vec::with_capacity(self.subnets.len() + self.params.add_routes.len());
-            routes.extend(&self.params.add_routes);
-            routes.extend(&self.subnets);
-            routes.retain(|r| !self.params.ignore_routes.contains(r));
-            let network = Ipv4Net::with_netmask(session.address, session.netmask)?;
-            if network.prefix_len() < 32 {
-                routes.push(network.trunc());
-            }
             RoutingConfig::Split {
                 destination: self.gateway_address,
-                routes,
+                routes: self.split_routes(session)?,
             }
         };
 
@@ -209,7 +226,7 @@ impl TunIPsecTunnel {
 
     pub(super) async fn run(
         &mut self,
-        mut command_receiver: tokio::sync::mpsc::Receiver<TunnelCommand>,
+        command_receiver: tokio::sync::mpsc::Receiver<TunnelCommand>,
         event_sender: tokio::sync::mpsc::Sender<TunnelEvent>,
     ) -> anyhow::Result<()> {
         debug!(
@@ -228,6 +245,35 @@ impl TunIPsecTunnel {
             .ipsec_session()
             .with_context(|| tr!("error-no-ipsec-session"))?
             .clone();
+
+        let resolver_config = ResolverConfig::builder(self.params.clone(), Platform::get().get_features().await)
+            .search_domains(&session.domains)
+            .dns_servers(session.dns.iter().cloned())
+            .build();
+
+        if let Some(socks_proxy) = self.params.socks_proxy {
+            let stack = UserspaceStack::new(session.address, self.params.mtu);
+            let listener = SocksServer::bind(socks_proxy).await?;
+            let server = SocksServer::new(
+                stack.clone(),
+                self.tunnel_routes(&session)?,
+                resolver_config.dns_servers.clone(),
+            );
+            let server = tokio::spawn(server.run(listener));
+            let result = self
+                .run_device(
+                    TunnelDevice::Userspace(stack.clone()),
+                    format!("socks5://{socks_proxy}"),
+                    None,
+                    Some(stack),
+                    resolver_config,
+                    command_receiver,
+                    event_sender,
+                )
+                .await;
+            server.abort();
+            return result;
+        }
 
         let tun = TunDevice::new(name_hint)?;
         let tun_name = tun.name().to_owned();
@@ -264,16 +310,9 @@ impl TunIPsecTunnel {
             .configure_device(&device_config)
             .await?;
 
-        let dev = tun.inner();
-        let tun_sender = dev.clone();
-        let tun_receiver = dev.clone();
+        let dev = TunnelDevice::Tun(tun.inner());
 
         self.tun_device = Some(tun);
-
-        let resolver_config = ResolverConfig::builder(self.params.clone(), Platform::get().get_features().await)
-            .search_domains(&session.domains)
-            .dns_servers(session.dns.iter().cloned())
-            .build();
 
         // Routing first (needs &mut self to stash the configurator), then DNS.
         // Borrowing constraints prevent the earlier try_join.
@@ -281,6 +320,38 @@ impl TunIPsecTunnel {
         if !self.params.no_dns {
             self.setup_dns(&resolver_config, &tun_name, false).await?;
         }
+
+        self.run_device(
+            dev,
+            tun_name,
+            nat,
+            None,
+            resolver_config,
+            command_receiver,
+            event_sender,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_device(
+        &mut self,
+        dev: TunnelDevice,
+        tun_name: String,
+        nat: Option<StaticNat>,
+        stack: Option<Arc<UserspaceStack>>,
+        resolver_config: ResolverConfig,
+        mut command_receiver: tokio::sync::mpsc::Receiver<TunnelCommand>,
+        event_sender: tokio::sync::mpsc::Sender<TunnelEvent>,
+    ) -> anyhow::Result<()> {
+        let session = self
+            .session
+            .ipsec_session()
+            .with_context(|| tr!("error-no-ipsec-session"))?
+            .clone();
+
+        let tun_sender = dev.clone();
+        let tun_receiver = dev;
 
         let mut snx_receiver = self.receiver.take().context("No receiver")?;
 
@@ -367,8 +438,8 @@ impl TunIPsecTunnel {
             dns_servers: resolver_config.dns_servers,
             search_domains: resolver_config.search_domains,
             interface_name: tun_name.clone(),
-            dns_configured: !self.params.no_dns,
-            routing_configured: !self.params.no_routing,
+            dns_configured: !self.params.no_dns && stack.is_none(),
+            routing_configured: !self.params.no_routing && stack.is_none(),
             default_route: self.params.default_route,
             profile_id: self.params.profile_id,
             profile_name: self.params.profile_name.clone(),
@@ -409,7 +480,7 @@ impl TunIPsecTunnel {
 
                         let new_address = Ipv4Net::with_netmask(session.address, session.netmask).unwrap_or(ip_address);
 
-                        if nat.is_none() && ip_address != new_address {
+                        if nat.is_none() && stack.is_none() && ip_address != new_address {
                             debug!(
                                 "IP address changed from {} to {}, replacing it for device {}",
                                 ip_address, new_address, tun_name
@@ -448,11 +519,17 @@ impl TunIPsecTunnel {
             Some(KeepaliveRunner::KEEPALIVE_INTERVAL),
         );
         keepalive_runner.set_event_sender(event_sender.clone());
+        if let Some(stack) = &stack {
+            keepalive_runner.set_userspace_stack(stack.clone());
+        }
 
         let ka_run = keepalive_runner.run();
         pin_mut!(ka_run);
 
-        let scv_runner = ScvRunner::new(keepalive_address, tun_name.clone(), ready.clone());
+        let mut scv_runner = ScvRunner::new(keepalive_address, tun_name.clone(), ready.clone());
+        if let Some(stack) = &stack {
+            scv_runner.set_userspace_stack(stack.clone());
+        }
 
         let scv_run = scv_runner.run();
         pin_mut!(scv_run);

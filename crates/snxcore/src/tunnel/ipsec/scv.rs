@@ -12,6 +12,7 @@ use tracing::trace;
 use crate::{
     model::params::TunnelParams,
     platform::{NetworkInterface, Platform, PlatformAccess, UdpSocketExt},
+    tunnel::userspace::{TunnelUdpSocket, UserspaceStack},
 };
 
 const SCV_INTERVAL: Duration = Duration::from_secs(20);
@@ -28,6 +29,7 @@ pub struct ScvRunner {
     dst: Ipv4Addr,
     tunnel_device: String,
     ready: Arc<AtomicBool>,
+    stack: Option<Arc<UserspaceStack>>,
 }
 
 impl ScvRunner {
@@ -36,14 +38,23 @@ impl ScvRunner {
             dst,
             tunnel_device,
             ready,
+            stack: None,
         }
     }
 
-    pub async fn run(&self) -> anyhow::Result<()> {
-        let udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    pub fn set_userspace_stack(&mut self, stack: Arc<UserspaceStack>) {
+        self.stack = Some(stack);
+    }
 
-        // Force egress via the tunnel adapter — see KeepaliveRunner for why.
-        udp.bind_to_tunnel(&self.tunnel_device)?;
+    pub async fn run(&self) -> anyhow::Result<()> {
+        let udp = if let Some(stack) = &self.stack {
+            TunnelUdpSocket::Userspace(stack.udp_bind().await?)
+        } else {
+            let udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            // Force egress via the tunnel adapter — see KeepaliveRunner for why.
+            udp.bind_to_tunnel(&self.tunnel_device)?;
+            TunnelUdpSocket::Os(udp)
+        };
 
         let now = std::time::Instant::now();
 
@@ -51,7 +62,7 @@ impl ScvRunner {
             if Platform::get().new_network_interface().is_online() && self.ready.load(Ordering::SeqCst) {
                 trace!("Sending SCV data to {}", self.dst);
                 let _ = udp
-                    .send_to(SCV_COMPLIANCE_DATA, (self.dst, TunnelParams::IPSEC_SCV_PORT))
+                    .send_to(SCV_COMPLIANCE_DATA, (self.dst, TunnelParams::IPSEC_SCV_PORT).into())
                     .await;
                 tokio::time::sleep(SCV_INTERVAL).await;
             } else {

@@ -152,6 +152,12 @@ impl Ikev1TunnelConnector {
             params.transport_type
         };
 
+        let esp_transport = if params.socks_proxy.is_some() && esp_transport == TransportType::Kernel {
+            TransportType::Udp
+        } else {
+            esp_transport
+        };
+
         debug!("ESP transport: {}", esp_transport);
 
         Ok(Self {

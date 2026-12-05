@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tracing::debug;
 use tun::AbstractDevice;
 
+use crate::tunnel::userspace::UserspaceStack;
+
 pub struct TunDevice {
     inner: Arc<tun::AsyncDevice>,
     dev_name: String,
@@ -40,5 +42,27 @@ impl TunDevice {
 
     pub fn inner(&self) -> Arc<tun::AsyncDevice> {
         self.inner.clone()
+    }
+}
+
+#[derive(Clone)]
+pub enum TunnelDevice {
+    Tun(Arc<tun::AsyncDevice>),
+    Userspace(Arc<UserspaceStack>),
+}
+
+impl TunnelDevice {
+    pub async fn send(&self, packet: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tun(dev) => dev.send(packet).await,
+            Self::Userspace(stack) => stack.send(packet).await,
+        }
+    }
+
+    pub async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tun(dev) => dev.recv(buf).await,
+            Self::Userspace(stack) => stack.recv(buf).await,
+        }
     }
 }

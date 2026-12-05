@@ -49,6 +49,7 @@
 | `client-logging-data=<path>`                         | A path to a json file which contains a custom client_logging_data structure (*). Used to impersonate the official Check Point client.                    |
 | `mfa-code=<code>`                                    | MFA code to use in non-interactive scripts, typically a TOTP code. Never written back on save; add/remove it manually in the config file.                |
 | `user-defined-factor=<factor>`                       | Authentication factor to use when the server advertises `user_defined`, e.g. `certificate` for certificate auth.                                         |
+| `socks-proxy=<address:port>`                         | Expose the tunnel as a SOCKS5 proxy on this address (e.g. `127.0.0.1:1080`) instead of a tun device. See [SOCKS5 proxy mode](socks-proxy.md). |
 
 
 (*) client_logging_data structure, all fields are optional:

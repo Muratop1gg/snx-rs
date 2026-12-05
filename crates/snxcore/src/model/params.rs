@@ -1,7 +1,7 @@
 use std::{
     fmt, fs,
     io::{Cursor, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -702,6 +702,8 @@ pub struct TunnelParams {
     #[serde(default)]
     pub notification_level: NotificationLevel,
     pub user_defined_factor: Option<String>,
+    #[serde(default)]
+    pub socks_proxy: Option<SocketAddr>,
     #[serde(skip)]
     pub config_file: PathBuf,
 }
@@ -762,6 +764,7 @@ impl Default for TunnelParams {
             use_internal_gateway_ip: false,
             notification_level: NotificationLevel::default(),
             user_defined_factor: None,
+            socks_proxy: None,
             config_file: Self::default_config_path(),
         }
     }
@@ -821,6 +824,7 @@ impl PartialEq for TunnelParams {
             && self.use_internal_gateway_ip == other.use_internal_gateway_ip
             && self.notification_level == other.notification_level
             && self.user_defined_factor == other.user_defined_factor
+            && self.socks_proxy == other.socks_proxy
             && self.config_file == other.config_file
     }
 }
@@ -914,6 +918,7 @@ impl TunnelParams {
                 "use-internal-gateway-ip" => params.use_internal_gateway_ip = v.parse().unwrap_or_default(),
                 "notification-level" => params.notification_level = v.parse().unwrap_or_default(),
                 "user-defined-factor" => params.user_defined_factor = Some(v).filter(|v| !v.is_empty()),
+                "socks-proxy" => params.socks_proxy = v.parse().ok(),
                 "mfa-code" => params.mfa_code = Some(v),
                 other => {
                     warn!("Ignoring unknown option: {}", other);
@@ -1045,6 +1050,10 @@ impl TunnelParams {
             writeln!(buf, "user-defined-factor={user_defined_factor}")?;
         }
 
+        if let Some(socks_proxy) = self.socks_proxy {
+            writeln!(buf, "socks-proxy={socks_proxy}")?;
+        }
+
         PathBuf::from(&self.config_file).parent().iter().for_each(|dir| {
             let _ = fs::create_dir_all(dir);
         });
@@ -1150,6 +1159,7 @@ mod tests {
             use_internal_gateway_ip: true,
             notification_level: NotificationLevel::Standard,
             user_defined_factor: Some("certificate".to_string()),
+            socks_proxy: Some("127.0.0.1:1080".parse().unwrap()),
             config_file: temp_path.to_owned(),
         };
 
